@@ -866,26 +866,21 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
         }
         handPinchPrevRef.current = isPinching;
 
-        // Smoothly float the grabbed piece or gently lift hoverable piece
+        // Smoothly float ONLY the pinched/grabbed piece — keep hovered pieces firmly seated on the board
         pieceMapRef.current.forEach((mesh, sq) => {
           if (activeAnimRef.current && activeAnimRef.current.mesh === mesh) return;
           if (sq === handGrabbedSquareRef.current) {
             const target = new THREE.Vector3(
               handSmoothedWorldRef.current.x,
-              0.88,
+              0.92,
               handSmoothedWorldRef.current.z
             );
-            mesh.position.lerp(target, 0.35);
+            mesh.position.lerp(target, 0.38);
           } else {
             const base = squareToWorld(sq);
-            const isHoverOwn =
-              !handGrabbedSquareRef.current &&
-              sq === hoveredSq &&
-              state.chess.get(sq)?.color === state.chess.turn();
-            const targetY = isHoverOwn ? 0.22 : 0;
-            mesh.position.x = THREE.MathUtils.lerp(mesh.position.x, base.x, 0.25);
-            mesh.position.z = THREE.MathUtils.lerp(mesh.position.z, base.z, 0.25);
-            mesh.position.y = THREE.MathUtils.lerp(mesh.position.y, targetY, 0.25);
+            mesh.position.x = THREE.MathUtils.lerp(mesh.position.x, base.x, 0.28);
+            mesh.position.z = THREE.MathUtils.lerp(mesh.position.z, base.z, 0.28);
+            mesh.position.y = THREE.MathUtils.lerp(mesh.position.y, 0, 0.28);
           }
         });
       } else {

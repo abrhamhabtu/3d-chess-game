@@ -143,7 +143,7 @@ export const useGameStore = create<GameStore>((set, get) => {
 
     handTrackingEnabled: false,
     handMirror: true,
-    pinchSensitivity: 0.42,
+    pinchSensitivity: 0.25,
     handCursor: null,
     handTrackerStatus: 'idle',
     handTrackerError: null,

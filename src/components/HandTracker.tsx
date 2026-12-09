@@ -20,6 +20,15 @@ const MODEL_URL =
 const ZONE_MIN = 0.14;
 const ZONE_MAX = 0.86;
 
+// Precision pinch state machine tuning:
+// - Requires 2 consecutive frames of thumb+index actually touching to pick up
+// - Requires 3 consecutive frames clearly opened (wide hysteresis) to release
+// - Holds piece for up to 280ms if hand detection flickers briefly while moving fast
+const ENGAGE_CONFIRM_FRAMES = 2;
+const RELEASE_CONFIRM_FRAMES = 3;
+const RELEASE_HYSTERESIS = 0.16;
+const LOST_HAND_GRACE_MS = 280;
+
 function mapToActiveZone(val: number): number {
   const mapped = (val - ZONE_MIN) / (ZONE_MAX - ZONE_MIN);
   return Math.max(0, Math.min(1, mapped));
@@ -50,9 +59,14 @@ const HandTracker: React.FC = () => {
     let stream: MediaStream | null = null;
     let rafId = 0;
 
-    const filterX = new OneEuroFilter(1.6, 0.08, 1.0);
-    const filterY = new OneEuroFilter(1.6, 0.08, 1.0);
+    const filterX = new OneEuroFilter(1.5, 0.06, 1.0);
+    const filterY = new OneEuroFilter(1.5, 0.06, 1.0);
+    const filterRatio = new OneEuroFilter(3.0, 0.1, 1.0);
+
     let isPinchingState = false;
+    let engageFrames = 0;
+    let releaseFrames = 0;
+    let lastHandSeenMs = 0;
     let lastVideoTime = -1;
     let frameCount = 0;
     let lastFpsStamp = performance.now();
@@ -63,7 +77,6 @@ const HandTracker: React.FC = () => {
       setHandTrackerMeta({ status: 'loading', error: null });
 
       try {
-        // 1. Request webcam stream first so user gets immediate permission prompt
         if (!navigator.mediaDevices?.getUserMedia) {
           throw new Error('Camera API unavailable in this browser context (requires HTTPS or localhost).');
         }
@@ -88,7 +101,6 @@ const HandTracker: React.FC = () => {
         video.srcObject = stream;
         await video.play();
 
-        // 2. Load MediaPipe Tasks Vision WASM (local first, CDN fallback)
         let vision;
         try {
           vision = await FilesetResolver.forVisionTasks('/mediapipe/wasm');
@@ -100,7 +112,6 @@ const HandTracker: React.FC = () => {
 
         if (cancelled) return;
 
-        // 3. Create HandLandmarker (GPU preferred, automatic CPU fallback)
         let activeDelegate: 'GPU' | 'CPU' = 'GPU';
         try {
           landmarker = await HandLandmarker.createFromOptions(vision, {
@@ -110,9 +121,9 @@ const HandTracker: React.FC = () => {
             },
             runningMode: 'VIDEO',
             numHands: 1,
-            minHandDetectionConfidence: 0.55,
-            minHandPresenceConfidence: 0.55,
-            minTrackingConfidence: 0.55,
+            minHandDetectionConfidence: 0.6,
+            minHandPresenceConfidence: 0.6,
+            minTrackingConfidence: 0.6,
           });
         } catch {
           activeDelegate = 'CPU';
@@ -123,9 +134,9 @@ const HandTracker: React.FC = () => {
             },
             runningMode: 'VIDEO',
             numHands: 1,
-            minHandDetectionConfidence: 0.55,
-            minHandPresenceConfidence: 0.55,
-            minTrackingConfidence: 0.55,
+            minHandDetectionConfidence: 0.6,
+            minHandPresenceConfidence: 0.6,
+            minTrackingConfidence: 0.6,
           });
         }
 
@@ -136,7 +147,6 @@ const HandTracker: React.FC = () => {
 
         setHandTrackerMeta({ status: 'ready', delegate: activeDelegate, error: null });
 
-        // 4. Real-time detection loop
         const detectLoop = (nowMs: number) => {
           if (cancelled) return;
           rafId = requestAnimationFrame(detectLoop);
@@ -148,7 +158,7 @@ const HandTracker: React.FC = () => {
           const ctx = canvas.getContext('2d');
           if (!ctx) return;
 
-          const { handMirror: mirrored, pinchSensitivity: sensitivity } = useGameStore.getState();
+          const { handMirror: mirrored, pinchSensitivity: engageThreshold } = useGameStore.getState();
 
           if (v.currentTime !== lastVideoTime) {
             lastVideoTime = v.currentTime;
@@ -162,7 +172,6 @@ const HandTracker: React.FC = () => {
 
             const result = landmarker.detectForVideo(v, nowMs);
 
-            // Draw live camera feed onto canvas
             ctx.save();
             ctx.clearRect(0, 0, canvas.width, canvas.height);
             if (mirrored) {
@@ -172,60 +181,83 @@ const HandTracker: React.FC = () => {
             ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
             ctx.restore();
 
-            // Subtle dark vignette for crisp neon HUD contrast
             ctx.fillStyle = 'rgba(7, 10, 18, 0.22)';
             ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-            // Draw active tracking zone frame
+            // Active tracking zone frame
             const zx = ZONE_MIN * canvas.width;
             const zy = ZONE_MIN * canvas.height;
             const zw = (ZONE_MAX - ZONE_MIN) * canvas.width;
             const zh = (ZONE_MAX - ZONE_MIN) * canvas.height;
-            ctx.strokeStyle = 'rgba(251, 191, 36, 0.28)';
-            ctx.lineWidth = 1.5;
+            ctx.strokeStyle = isPinchingState
+              ? 'rgba(52, 211, 153, 0.48)'
+              : 'rgba(251, 191, 36, 0.28)';
+            ctx.lineWidth = isPinchingState ? 2 : 1.5;
             ctx.setLineDash([6, 6]);
             ctx.strokeRect(zx, zy, zw, zh);
             ctx.setLineDash([]);
 
             if (result.landmarks && result.landmarks.length > 0) {
+              lastHandSeenMs = nowMs;
               const lm: NormalizedLandmark[] = result.landmarks[0];
               const confidence = result.handednesses?.[0]?.[0]?.score ?? 0.9;
 
               const wrist = lm[0];
               const thumbTip = lm[4];
+              const indexMcp = lm[5];
               const indexTip = lm[8];
               const middleMcp = lm[9];
+              const pinkyMcp = lm[17];
 
-              // Scale-invariant pinch ratio normalized by palm length
-              const palmScale = Math.max(
-                0.05,
-                Math.hypot(wrist.x - middleMcp.x, wrist.y - middleMcp.y, (wrist.z - middleMcp.z) * 0.5)
-              );
-              const pinchDist = Math.hypot(
-                thumbTip.x - indexTip.x,
-                thumbTip.y - indexTip.y,
-                (thumbTip.z - indexTip.z) * 0.5
-              );
-              const pinchRatio = pinchDist / palmScale;
+              // Robust 2D palm scale (immune to noisy MediaPipe Z depth and hand pitch)
+              const aspect = canvas.width / canvas.height;
+              const dist2D = (a: NormalizedLandmark, b: NormalizedLandmark) =>
+                Math.hypot((a.x - b.x) * aspect, a.y - b.y);
 
-              // Hysteresis prevents jittery drops while pinching
-              const engageThreshold = sensitivity;
-              const releaseThreshold = sensitivity + 0.13;
-              if (!isPinchingState && pinchRatio < engageThreshold) {
-                isPinchingState = true;
-              } else if (isPinchingState && pinchRatio > releaseThreshold) {
-                isPinchingState = false;
+              const palmLength = dist2D(wrist, middleMcp);
+              const palmWidth = dist2D(indexMcp, pinkyMcp) * 1.25;
+              const palmScale = Math.max(0.06, palmLength, palmWidth);
+
+              const rawPinchDist = dist2D(thumbTip, indexTip);
+              const tSec = nowMs * 0.001;
+              const pinchRatio = filterRatio.filter(rawPinchDist / palmScale, tSec);
+
+              const releaseThreshold = engageThreshold + RELEASE_HYSTERESIS;
+
+              // Precision debounced pinch state machine:
+              // Never picks up on hover; never drops until fingers clearly separate.
+              if (!isPinchingState) {
+                if (pinchRatio < engageThreshold) {
+                  engageFrames++;
+                  if (engageFrames >= ENGAGE_CONFIRM_FRAMES) {
+                    isPinchingState = true;
+                    engageFrames = 0;
+                    releaseFrames = 0;
+                  }
+                } else {
+                  engageFrames = 0;
+                }
+              } else {
+                if (pinchRatio > releaseThreshold) {
+                  releaseFrames++;
+                  if (releaseFrames >= RELEASE_CONFIRM_FRAMES) {
+                    isPinchingState = false;
+                    releaseFrames = 0;
+                    engageFrames = 0;
+                  }
+                } else {
+                  releaseFrames = 0;
+                }
               }
 
-              // Anchor point: blend toward thumb-index midpoint during pinch for stability
-              const rawX = isPinchingState ? (indexTip.x + thumbTip.x) * 0.5 : indexTip.x;
-              const rawY = isPinchingState ? (indexTip.y + thumbTip.y) * 0.5 : indexTip.y;
-              const orientedX = mirrored ? 1 - rawX : rawX;
+              // Track index tip while hovering; lock to thumb+index midpoint while pinched
+              const anchorX = isPinchingState ? (indexTip.x + thumbTip.x) * 0.5 : indexTip.x;
+              const anchorY = isPinchingState ? (indexTip.y + thumbTip.y) * 0.5 : indexTip.y;
+              const orientedX = mirrored ? 1 - anchorX : anchorX;
 
               const zoneX = mapToActiveZone(orientedX);
-              const zoneY = mapToActiveZone(rawY);
+              const zoneY = mapToActiveZone(anchorY);
 
-              const tSec = nowMs * 0.001;
               const smoothX = filterX.filter(zoneX, tSec);
               const smoothY = filterY.filter(zoneY, tSec);
 
@@ -241,17 +273,16 @@ const HandTracker: React.FC = () => {
                 setHandTrackerMeta({ status: 'tracking' });
               }
 
-              // Helper to transform landmark to canvas coordinates
               const toCanvas = (p: NormalizedLandmark) => ({
                 x: (mirrored ? 1 - p.x : p.x) * canvas.width,
                 y: p.y * canvas.height,
               });
 
-              // Draw glowing skeleton
+              // Draw skeleton
               ctx.lineWidth = 2.2;
               ctx.strokeStyle = isPinchingState
-                ? 'rgba(52, 211, 153, 0.85)'
-                : 'rgba(56, 189, 248, 0.78)';
+                ? 'rgba(52, 211, 153, 0.9)'
+                : 'rgba(56, 189, 248, 0.75)';
               for (const [a, b] of HAND_CONNECTIONS) {
                 const pa = toCanvas(lm[a]);
                 const pb = toCanvas(lm[b]);
@@ -261,12 +292,12 @@ const HandTracker: React.FC = () => {
                 ctx.stroke();
               }
 
-              // Draw landmark dots
+              // Draw landmarks
               for (let i = 0; i < lm.length; i++) {
                 const pt = toCanvas(lm[i]);
                 const isKey = i === 4 || i === 8;
                 ctx.beginPath();
-                ctx.arc(pt.x, pt.y, isKey ? 5.5 : 2.6, 0, Math.PI * 2);
+                ctx.arc(pt.x, pt.y, isKey ? 6 : 2.6, 0, Math.PI * 2);
                 ctx.fillStyle = isKey
                   ? isPinchingState
                     ? '#34d399'
@@ -275,7 +306,7 @@ const HandTracker: React.FC = () => {
                 ctx.fill();
               }
 
-              // Draw pinch connector & gauge ring between thumb & index
+              // Pinch connector & contact ring between thumb and index
               const pThumb = toCanvas(thumbTip);
               const pIndex = toCanvas(indexTip);
               const midX = (pThumb.x + pIndex.x) * 0.5;
@@ -284,20 +315,49 @@ const HandTracker: React.FC = () => {
               ctx.beginPath();
               ctx.moveTo(pThumb.x, pThumb.y);
               ctx.lineTo(pIndex.x, pIndex.y);
-              ctx.strokeStyle = isPinchingState ? '#34d399' : '#fbbf24';
-              ctx.lineWidth = isPinchingState ? 3.5 : 2;
+              ctx.strokeStyle = isPinchingState ? '#34d399' : 'rgba(251, 191, 36, 0.75)';
+              ctx.lineWidth = isPinchingState ? 4 : 2;
               ctx.stroke();
 
-              // Pinch progress ring
-              const closeness = Math.max(0, Math.min(1, 1 - (pinchRatio - engageThreshold) / 0.55));
+              // Solid emerald lock ring when pinched; subtle progress arc as fingers approach
+              const closeness = Math.max(0, Math.min(1, 1 - (pinchRatio - engageThreshold) / 0.45));
               ctx.beginPath();
-              ctx.arc(midX, midY, isPinchingState ? 15 : 12, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * closeness);
+              ctx.arc(
+                midX,
+                midY,
+                isPinchingState ? 16 : 12,
+                -Math.PI / 2,
+                -Math.PI / 2 + Math.PI * 2 * (isPinchingState ? 1 : closeness)
+              );
               ctx.strokeStyle = isPinchingState ? '#34d399' : '#38bdf8';
-              ctx.lineWidth = 3;
+              ctx.lineWidth = isPinchingState ? 3.5 : 2.5;
               ctx.stroke();
+
+              // Compact live pinch meter bar at top of camera feed
+              const barW = 140;
+              const barH = 6;
+              const barX = 12;
+              const barY = 12;
+              ctx.fillStyle = 'rgba(0, 0, 0, 0.55)';
+              ctx.fillRect(barX, barY, barW, barH);
+              const fillFrac = Math.max(0, Math.min(1, 1 - pinchRatio / 0.75));
+              ctx.fillStyle = isPinchingState ? '#34d399' : '#38bdf8';
+              ctx.fillRect(barX, barY, barW * fillFrac, barH);
+              // Threshold tick mark
+              const threshX = barX + barW * Math.max(0, Math.min(1, 1 - engageThreshold / 0.75));
+              ctx.fillStyle = '#fbbf24';
+              ctx.fillRect(threshX - 1, barY - 2, 2, barH + 4);
             } else {
+              // Grace period: if hand flickers out briefly while pinching, keep holding!
+              if (isPinchingState && nowMs - lastHandSeenMs < LOST_HAND_GRACE_MS) {
+                return;
+              }
               isPinchingState = false;
+              engageFrames = 0;
+              releaseFrames = 0;
               filterX.reset();
+              filterY.reset();
+              filterRatio.reset();
               setHandCursor(null);
               if (useGameStore.getState().handTrackerStatus === 'tracking') {
                 setHandTrackerMeta({ status: 'ready' });
@@ -410,7 +470,6 @@ const HandTracker: React.FC = () => {
           className="w-full h-full object-cover block"
         />
 
-        {/* Loading / Error overlay */}
         {(handTrackerStatus === 'loading' || handTrackerStatus === 'error') && (
           <div className="absolute inset-0 flex flex-col items-center justify-center p-4 text-center bg-slate-950/85 backdrop-blur-sm">
             {handTrackerStatus === 'loading' ? (
@@ -435,7 +494,6 @@ const HandTracker: React.FC = () => {
           </div>
         )}
 
-        {/* Live Square & Gesture Badge */}
         {handTrackerStatus === 'tracking' && (
           <div className="absolute bottom-2 left-2 right-2 flex items-center justify-between pointer-events-none">
             <div className="px-2 py-1 rounded-lg bg-black/65 backdrop-blur-md border border-white/10 text-[11px] font-mono-code text-slate-200 flex items-center gap-1.5">
@@ -449,7 +507,7 @@ const HandTracker: React.FC = () => {
                   : 'bg-black/65 border-white/10 text-slate-300'
               }`}
             >
-              {selectedSquare ? `Holding ${selectedSquare.toUpperCase()}` : 'Pinch to grab'}
+              {selectedSquare ? `HOLDING ${selectedSquare.toUpperCase()}` : 'HOVER — Touch fingers to grab'}
             </div>
           </div>
         )}
@@ -463,24 +521,23 @@ const HandTracker: React.FC = () => {
         )}
       </div>
 
-      {/* Collapsible Calibration Drawer */}
       {showSettings && (
         <div className="px-3 py-2.5 bg-black/40 border-t border-white/10 space-y-2">
           <div className="flex items-center justify-between text-[11px]">
-            <span className="text-slate-300">Pinch Sensitivity</span>
+            <span className="text-slate-300">Pinch Contact Threshold</span>
             <span className="font-mono-code text-amber-300">{Math.round(pinchSensitivity * 100)}%</span>
           </div>
           <input
             type="range"
-            min={0.28}
-            max={0.58}
-            step={0.02}
+            min={0.16}
+            max={0.38}
+            step={0.01}
             value={pinchSensitivity}
             onChange={(e) => setPinchSensitivity(parseFloat(e.target.value))}
             className="w-full accent-amber-400 h-1.5 bg-slate-700 rounded-lg cursor-pointer"
           />
           <p className="text-[10px] text-slate-400 leading-snug">
-            Higher = easier pinch trigger. Pinch thumb + index to pick up a piece, move over a glowing square, and release to drop.
+            Lower = fingers must touch tightly before grabbing. Once grabbed, the piece stays held until you clearly open your fingers.
           </p>
         </div>
       )}
