@@ -1,6 +1,21 @@
-import { Chess, Move, PieceSymbol } from 'chess.js';
+import { Chess, Move, PieceSymbol, Square } from 'chess.js';
 
 export type AIDifficulty = 'casual' | 'club' | 'master';
+
+export type MoveGrade = 'best' | 'good' | 'inaccuracy' | 'mistake' | 'blunder';
+
+export interface MoveAnalysis {
+  playedSan: string;
+  playedFrom: Square;
+  playedTo: Square;
+  bestSan: string;
+  bestFrom: Square;
+  bestTo: Square;
+  evalAfterCp: number; // from White's perspective
+  cpLoss: number;
+  grade: MoveGrade;
+  tip: string;
+}
 
 const PIECE_VALUES: Record<PieceSymbol, number> = {
   p: 100,
@@ -11,7 +26,6 @@ const PIECE_VALUES: Record<PieceSymbol, number> = {
   k: 20000,
 };
 
-// Piece-square tables from White's perspective (rank 8 at index 0 -> rank 1 at index 7)
 const PAWN_TABLE = [
   0, 0, 0, 0, 0, 0, 0, 0,
   50, 50, 50, 50, 50, 50, 50, 50,
@@ -87,7 +101,7 @@ const TABLES: Record<PieceSymbol, number[]> = {
   k: KING_TABLE,
 };
 
-function evaluateBoard(chess: Chess): number {
+export function evaluateBoard(chess: Chess): number {
   if (chess.isCheckmate()) {
     return chess.turn() === 'w' ? -99999 : 99999;
   }
@@ -168,6 +182,31 @@ function minimax(
   }
 }
 
+export function getBestMoveWithEval(
+  fen: string,
+  depth = 2
+): { move: Move; scoreCp: number } | null {
+  const chess = new Chess(fen);
+  const moves = orderMoves(chess.moves({ verbose: true }));
+  if (moves.length === 0) return null;
+
+  const isWhiteTurn = chess.turn() === 'w';
+  let bestMove = moves[0];
+  let bestScore = isWhiteTurn ? -Infinity : Infinity;
+
+  for (const move of moves) {
+    chess.move(move);
+    const score = minimax(chess, depth - 1, -Infinity, Infinity, !isWhiteTurn);
+    chess.undo();
+    if (isWhiteTurn ? score > bestScore : score < bestScore) {
+      bestScore = score;
+      bestMove = move;
+    }
+  }
+
+  return { move: bestMove, scoreCp: bestScore };
+}
+
 export function getBestAIMove(fen: string, difficulty: AIDifficulty): Move | null {
   const chess = new Chess(fen);
   const moves = orderMoves(chess.moves({ verbose: true }));
@@ -175,7 +214,6 @@ export function getBestAIMove(fen: string, difficulty: AIDifficulty): Move | nul
 
   const isWhiteTurn = chess.turn() === 'w';
 
-  // Casual: depth 1 with slight randomness among top moves
   if (difficulty === 'casual') {
     const scored = moves.map((move) => {
       chess.move(move);
@@ -197,7 +235,6 @@ export function getBestAIMove(fen: string, difficulty: AIDifficulty): Move | nul
     const score = minimax(chess, depth - 1, -Infinity, Infinity, !isWhiteTurn);
     chess.undo();
 
-    // Small tie-breaker noise so games feel varied
     const jitter = (Math.random() - 0.5) * (difficulty === 'club' ? 12 : 3);
     const adjusted = score + jitter;
 
@@ -208,4 +245,80 @@ export function getBestAIMove(fen: string, difficulty: AIDifficulty): Move | nul
   }
 
   return bestMove;
+}
+
+const CENTER_SQUARES = new Set(['d4', 'e4', 'd5', 'e5', 'c4', 'f4', 'c5', 'f5']);
+
+export function describeMoveReason(move: Move): string {
+  if (move.san.includes('#')) return 'Delivers checkmate!';
+  if (move.san.includes('+')) return 'Checks the opponent king to seize initiative.';
+  if (move.flags.includes('k') || move.flags.includes('q')) {
+    return 'Castles to safeguard your king and activate the rook.';
+  }
+  if (move.promotion) return 'Promotes the pawn into a powerful queen.';
+  if (move.captured) {
+    const names: Record<PieceSymbol, string> = {
+      p: 'pawn',
+      n: 'knight',
+      b: 'bishop',
+      r: 'rook',
+      q: 'queen',
+      k: 'king',
+    };
+    return `Captures the opponent's ${names[move.captured]} to win material.`;
+  }
+  if (CENTER_SQUARES.has(move.to)) {
+    return 'Fights for control of the center squares.';
+  }
+  if ((move.piece === 'n' || move.piece === 'b') && (move.from[1] === '1' || move.from[1] === '8')) {
+    return 'Develops a minor piece into an active square.';
+  }
+  return 'Improves piece coordination and board pressure.';
+}
+
+export function analyzePlayerMove(fenBefore: string, playedMove: Move): MoveAnalysis | null {
+  const bestResult = getBestMoveWithEval(fenBefore, 2);
+  if (!bestResult) return null;
+
+  const afterChess = new Chess(fenBefore);
+  afterChess.move(playedMove);
+  const isWhiteMover = playedMove.color === 'w';
+  const playedEval = minimax(afterChess, 1, -Infinity, Infinity, !isWhiteMover);
+
+  const bestEvalForMover = isWhiteMover ? bestResult.scoreCp : -bestResult.scoreCp;
+  const playedEvalForMover = isWhiteMover ? playedEval : -playedEval;
+  const cpLoss = Math.max(0, Math.round(bestEvalForMover - playedEvalForMover));
+
+  let grade: MoveGrade = 'best';
+  if (playedMove.from === bestResult.move.from && playedMove.to === bestResult.move.to) {
+    grade = 'best';
+  } else if (cpLoss <= 25) {
+    grade = 'best';
+  } else if (cpLoss <= 70) {
+    grade = 'good';
+  } else if (cpLoss <= 160) {
+    grade = 'inaccuracy';
+  } else if (cpLoss <= 300) {
+    grade = 'mistake';
+  } else {
+    grade = 'blunder';
+  }
+
+  const tip =
+    grade === 'best' || grade === 'good'
+      ? describeMoveReason(playedMove)
+      : `${bestResult.move.san} was stronger — ${describeMoveReason(bestResult.move).toLowerCase()}`;
+
+  return {
+    playedSan: playedMove.san,
+    playedFrom: playedMove.from,
+    playedTo: playedMove.to,
+    bestSan: bestResult.move.san,
+    bestFrom: bestResult.move.from,
+    bestTo: bestResult.move.to,
+    evalAfterCp: playedEval,
+    cpLoss,
+    grade,
+    tip,
+  };
 }

@@ -31,9 +31,16 @@ interface BurstParticle {
   maxLife: number;
 }
 
+interface ShockwaveRing {
+  mesh: THREE.Mesh;
+  life: number;
+  maxLife: number;
+  maxScale: number;
+}
+
 function squareToWorld(square: Square): THREE.Vector3 {
-  const file = square.charCodeAt(0) - 97; // 0..7 (a..h)
-  const rank = 8 - parseInt(square[1], 10); // 0..7 (8..1)
+  const file = square.charCodeAt(0) - 97;
+  const rank = 8 - parseInt(square[1], 10);
   return new THREE.Vector3(file * SQUARE_SIZE - BOARD_OFFSET, 0, rank * SQUARE_SIZE - BOARD_OFFSET);
 }
 
@@ -47,11 +54,18 @@ function worldToSquare(x: number, z: number): Square | null {
 }
 
 const CAMERA_PRESETS: Record<CameraPreset, { pos: [number, number, number]; target: [number, number, number] }> = {
-  white: { pos: [0, 9.8, 9.6], target: [0, 0, 0.2] },
-  black: { pos: [0, 9.8, -9.6], target: [0, 0, -0.2] },
-  overhead: { pos: [0, 14.2, 0.8], target: [0, 0, 0] },
-  cinematic: { pos: [7.8, 7.6, 8.2], target: [0, 0.1, 0] },
+  white: { pos: [0, 9.8, 9.8], target: [0, 0, 0.15] },
+  black: { pos: [0, 9.8, -9.8], target: [0, 0, -0.15] },
+  overhead: { pos: [0, 14.2, 0.7], target: [0, 0, 0] },
+  cinematic: { pos: [8.0, 7.8, 8.4], target: [0, 0.1, 0] },
 };
+
+function getResponsiveCameraPos(preset: CameraPreset, aspect: number): THREE.Vector3 {
+  const base = CAMERA_PRESETS[preset].pos;
+  // Pull camera smoothly back on narrow/portrait panes so files A–H are never clipped
+  const zoomOut = aspect < 1.25 ? Math.min(1.65, 1.25 / Math.max(aspect, 0.55)) : 1.0;
+  return new THREE.Vector3(base[0] * zoomOut, base[1] * zoomOut, base[2] * zoomOut);
+}
 
 const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
   const mountRef = useRef<HTMLDivElement>(null);
@@ -63,48 +77,71 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
   const boardTheme = useGameStore((s) => s.boardTheme);
   const cameraPreset = useGameStore((s) => s.cameraPreset);
   const cameraPresetTick = useGameStore((s) => s.cameraPresetTick);
+  const hintArrow = useGameStore((s) => s.hintArrow);
 
-  // Refs shared with the rAF loop
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
   const boardGroupRef = useRef<THREE.Group>(new THREE.Group());
   const piecesGroupRef = useRef<THREE.Group>(new THREE.Group());
   const highlightsGroupRef = useRef<THREE.Group>(new THREE.Group());
+  const hintGroupRef = useRef<THREE.Group>(new THREE.Group());
   const particlesGroupRef = useRef<THREE.Group>(new THREE.Group());
   const reticleGroupRef = useRef<THREE.Group>(new THREE.Group());
+  const grabAuraRef = useRef<THREE.Mesh | null>(null);
+  const reticleLightRef = useRef<THREE.PointLight | null>(null);
   const underglowLightRef = useRef<THREE.PointLight | null>(null);
 
   const pieceMapRef = useRef<Map<Square, THREE.Group>>(new Map());
   const activeAnimRef = useRef<MovingAnimation | null>(null);
   const burstParticlesRef = useRef<BurstParticle[]>([]);
+  const shockwavesRef = useRef<ShockwaveRing[]>([]);
   const lastProcessedMoveTsRef = useRef<number>(0);
 
-  // Camera smooth lerp target
   const camLerpRef = useRef<{
     active: boolean;
     targetPos: THREE.Vector3;
     targetLook: THREE.Vector3;
   }>({
     active: false,
-    targetPos: new THREE.Vector3(0, 9.8, 9.6),
+    targetPos: new THREE.Vector3(0, 9.6, 9.4),
     targetLook: new THREE.Vector3(0, 0, 0.2),
   });
 
-  // Hand interaction state inside 3D loop (no React re-render lag)
   const handPinchPrevRef = useRef<boolean>(false);
   const handGrabbedSquareRef = useRef<Square | null>(null);
   const handSmoothedWorldRef = useRef<THREE.Vector3>(new THREE.Vector3(0, 0, 0));
+  const prevHandWorldRef = useRef<THREE.Vector3>(new THREE.Vector3(0, 0, 0));
   const lastHoveredSqRef = useRef<Square | null>(null);
 
-  // Helper to spawn capture particle burst
+  const spawnShockwave = (pos: THREE.Vector3, hexColor: number, maxScale = 2.6) => {
+    const geo = new THREE.RingGeometry(0.28, 0.36, 36);
+    const mat = new THREE.MeshBasicMaterial({
+      color: hexColor,
+      transparent: true,
+      opacity: 0.9,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.rotation.x = -Math.PI / 2;
+    mesh.position.set(pos.x, 0.025, pos.z);
+    particlesGroupRef.current.add(mesh);
+    shockwavesRef.current.push({
+      mesh,
+      life: 0,
+      maxLife: 0.52,
+      maxScale,
+    });
+  };
+
   const spawnCaptureBurst = (pos: THREE.Vector3, accentHex: number) => {
     const geo = new THREE.OctahedronGeometry(0.065, 0);
-    for (let i = 0; i < 18; i++) {
+    for (let i = 0; i < 20; i++) {
       const mat = new THREE.MeshStandardMaterial({
         color: i % 2 === 0 ? accentHex : 0xffffff,
         emissive: accentHex,
-        emissiveIntensity: 0.7,
+        emissiveIntensity: 0.8,
         roughness: 0.2,
         metalness: 0.8,
         transparent: true,
@@ -112,19 +149,19 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
       });
       const mesh = new THREE.Mesh(geo, mat);
       mesh.position.set(pos.x, 0.35, pos.z);
-      const angle = (Math.PI * 2 * i) / 18 + Math.random() * 0.3;
-      const speed = 1.4 + Math.random() * 2.4;
+      const angle = (Math.PI * 2 * i) / 20 + Math.random() * 0.3;
+      const speed = 1.5 + Math.random() * 2.5;
       particlesGroupRef.current.add(mesh);
       burstParticlesRef.current.push({
         mesh,
-        velocity: new THREE.Vector3(Math.cos(angle) * speed, 2.2 + Math.random() * 2.5, Math.sin(angle) * speed),
+        velocity: new THREE.Vector3(Math.cos(angle) * speed, 2.3 + Math.random() * 2.5, Math.sin(angle) * speed),
         life: 0,
-        maxLife: 0.55 + Math.random() * 0.3,
+        maxLife: 0.58 + Math.random() * 0.28,
       });
     }
+    spawnShockwave(pos, 0xf43f5e, 3.2);
   };
 
-  // Build / rebuild the chessboard for a given theme
   const buildBoard = (theme: BoardTheme) => {
     const group = boardGroupRef.current;
     while (group.children.length > 0) {
@@ -163,7 +200,6 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
       }
     }
 
-    // Luxury multi-tier beveled border frame
     const frameMat = new THREE.MeshStandardMaterial({
       color: palette.frameColor,
       roughness: 0.35,
@@ -175,41 +211,33 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
       metalness: 0.92,
     });
 
-    // Outer deck
     const outerFrame = new THREE.Mesh(new THREE.BoxGeometry(9.0, 0.26, 9.0), frameMat);
     outerFrame.position.y = -0.22;
     outerFrame.receiveShadow = true;
     outerFrame.castShadow = true;
     group.add(outerFrame);
 
-    // Pedestal plinth underneath
     const plinth = new THREE.Mesh(new THREE.BoxGeometry(8.2, 0.22, 8.2), frameMat);
     plinth.position.y = -0.45;
     group.add(plinth);
 
-    // Metallic inlay trim lines around playing field
-    const trimThickness = 0.045;
-    const trimSpan = 8.12;
-    const trimY = -0.085;
     const trimPositions: [number, number, number, number][] = [
-      [0, -4.04, trimSpan, trimThickness],
-      [0, 4.04, trimSpan, trimThickness],
-      [-4.04, 0, trimThickness, trimSpan],
-      [4.04, 0, trimThickness, trimSpan],
+      [0, -4.04, 8.12, 0.045],
+      [0, 4.04, 8.12, 0.045],
+      [-4.04, 0, 0.045, 8.12],
+      [4.04, 0, 0.045, 8.12],
     ];
     for (const [tx, tz, w, d] of trimPositions) {
       const bar = new THREE.Mesh(new THREE.BoxGeometry(w, 0.03, d), metalTrimMat);
-      bar.position.set(tx, trimY, tz);
+      bar.position.set(tx, -0.085, tz);
       group.add(bar);
     }
 
-    // Outer metallic corner accents
-    const outerTrimSpan = 9.04;
     const outerPositions: [number, number, number, number][] = [
-      [0, -4.51, outerTrimSpan, 0.035],
-      [0, 4.51, outerTrimSpan, 0.035],
-      [-4.51, 0, 0.035, outerTrimSpan],
-      [4.51, 0, 0.035, outerTrimSpan],
+      [0, -4.51, 9.04, 0.035],
+      [0, 4.51, 9.04, 0.035],
+      [-4.51, 0, 0.035, 9.04],
+      [4.51, 0, 0.035, 9.04],
     ];
     for (const [tx, tz, w, d] of outerPositions) {
       const bar = new THREE.Mesh(new THREE.BoxGeometry(w, 0.04, d), metalTrimMat);
@@ -217,7 +245,6 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
       group.add(bar);
     }
 
-    // Engraved Algebraic Coordinates (A-H, 1-8)
     const files = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
     const labelGeo = new THREE.PlaneGeometry(0.32, 0.32);
     for (let i = 0; i < 8; i++) {
@@ -235,8 +262,7 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
       fNorth.position.set(i - BOARD_OFFSET, -0.086, -4.28);
       group.add(fNorth);
 
-      const rankStr = String(8 - i);
-      const rTex = createCoordinateLabelTexture(rankStr, palette.accentMetal);
+      const rTex = createCoordinateLabelTexture(String(8 - i), palette.accentMetal);
       const rMat = new THREE.MeshBasicMaterial({ map: rTex, transparent: true, opacity: 0.78 });
 
       const rWest = new THREE.Mesh(labelGeo, rMat);
@@ -260,7 +286,6 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
     }
   };
 
-  // Sync 3D chess pieces with current chess.js state
   const syncPieces = (theme: BoardTheme) => {
     const group = piecesGroupRef.current;
     while (group.children.length > 0) {
@@ -289,13 +314,12 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
       }
     }
 
-    // Animate newly executed move smoothly in a parabolic arc
     if (lastMove && lastMove.timestamp !== lastProcessedMoveTsRef.current) {
       lastProcessedMoveTsRef.current = lastMove.timestamp;
       const movedObj = pieceMapRef.current.get(lastMove.to);
+      const toPos = squareToWorld(lastMove.to);
       if (movedObj) {
         const fromPos = squareToWorld(lastMove.from);
-        const toPos = squareToWorld(lastMove.to);
         movedObj.position.copy(fromPos);
         activeAnimRef.current = {
           mesh: movedObj,
@@ -306,12 +330,75 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
         };
       }
       if (lastMove.captured) {
-        spawnCaptureBurst(squareToWorld(lastMove.to), palette.accentMetal);
+        spawnCaptureBurst(toPos, palette.accentMetal);
+      } else {
+        spawnShockwave(toPos, palette.accentMetal, 2.2);
       }
     }
   };
 
-  // Update board highlights (last move, check, selected piece, legal moves)
+  const syncHintArrow = () => {
+    const group = hintGroupRef.current;
+    while (group.children.length > 0) {
+      group.remove(group.children[0]);
+    }
+    const hint = useGameStore.getState().hintArrow;
+    if (!hint) return;
+
+    const fromPos = squareToWorld(hint.from);
+    const toPos = squareToWorld(hint.to);
+    const dir = new THREE.Vector3().subVectors(toPos, fromPos);
+    const dist = dir.length();
+    if (dist < 0.1) return;
+
+    const angle = Math.atan2(dir.x, dir.z);
+    const colorHex = hint.color === 'cyan' ? 0x38bdf8 : 0xfbbf24;
+
+    const arrowMat = new THREE.MeshStandardMaterial({
+      color: colorHex,
+      emissive: colorHex,
+      emissiveIntensity: 0.75,
+      roughness: 0.2,
+      metalness: 0.6,
+      transparent: true,
+      opacity: 0.9,
+    });
+
+    const arrowContainer = new THREE.Group();
+    arrowContainer.position.set(fromPos.x, 0.24, fromPos.z);
+    arrowContainer.rotation.y = angle;
+
+    const headLen = 0.42;
+    const shaftLen = Math.max(0.2, dist - headLen);
+
+    const shaft = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.05, shaftLen), arrowMat);
+    shaft.position.set(0, 0, shaftLen / 2);
+    arrowContainer.add(shaft);
+
+    const head = new THREE.Mesh(new THREE.ConeGeometry(0.26, headLen, 4), arrowMat);
+    head.rotation.x = Math.PI / 2;
+    head.rotation.z = Math.PI / 4;
+    head.scale.set(1, 1, 0.28);
+    head.position.set(0, 0, shaftLen + headLen * 0.42);
+    arrowContainer.add(head);
+
+    // Glowing ring at destination square
+    const targetRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.32, 0.44, 32),
+      new THREE.MeshBasicMaterial({
+        color: colorHex,
+        transparent: true,
+        opacity: 0.85,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      })
+    );
+    targetRing.rotation.x = -Math.PI / 2;
+    targetRing.position.set(toPos.x, 0.024, toPos.z);
+    group.add(targetRing);
+    group.add(arrowContainer);
+  };
+
   const syncHighlights = () => {
     const group = highlightsGroupRef.current;
     while (group.children.length > 0) {
@@ -320,7 +407,6 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
 
     const { chess, selectedSquare: sel, lastMove } = useGameStore.getState();
 
-    // Last move subtle golden glow
     if (lastMove) {
       [lastMove.from, lastMove.to].forEach((sq) => {
         const pos = squareToWorld(sq);
@@ -339,7 +425,6 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
       });
     }
 
-    // King in check pulsing crimson halo
     if (chess.inCheck()) {
       const turn = chess.turn();
       const board = chess.board();
@@ -370,7 +455,6 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
 
     if (!sel) return;
 
-    // Selected square glowing cyan/gold ring
     const selPos = squareToWorld(sel);
     const selTile = new THREE.Mesh(
       new THREE.PlaneGeometry(0.96, 0.96),
@@ -385,7 +469,6 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
     selTile.position.set(selPos.x, 0.012, selPos.z);
     group.add(selTile);
 
-    // Legal move markers
     const legalMoves = chess.moves({ square: sel, verbose: true });
     legalMoves.forEach((m) => {
       const pos = squareToWorld(m.to);
@@ -438,7 +521,6 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
     });
   };
 
-  // Initialize Three.js WebGL scene once
   useEffect(() => {
     const container = mountRef.current;
     if (!container) return;
@@ -458,7 +540,6 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
     const scene = new THREE.Scene();
     sceneRef.current = scene;
 
-    // Studio environment map for crisp metallic & marble reflections
     const pmrem = new THREE.PMREMGenerator(renderer);
     const roomEnv = new RoomEnvironment();
     const envTex = pmrem.fromScene(roomEnv, 0.04).texture;
@@ -466,13 +547,9 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
     roomEnv.dispose();
     pmrem.dispose();
 
-    const camera = new THREE.PerspectiveCamera(
-      42,
-      container.clientWidth / container.clientHeight,
-      0.1,
-      100
-    );
-    camera.position.set(0, 9.8, 9.6);
+    const initialAspect = container.clientWidth / Math.max(1, container.clientHeight);
+    const camera = new THREE.PerspectiveCamera(42, initialAspect, 0.1, 100);
+    camera.position.copy(getResponsiveCameraPos('white', initialAspect));
     cameraRef.current = camera;
 
     const controls = new OrbitControls(camera, renderer.domElement);
@@ -486,13 +563,16 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
     controls.update();
     controlsRef.current = controls;
 
-    // Stop camera preset lerp if user manually drags/zooms
-    const stopLerp = () => {
+    // Detect when user manually orbits/pans so we show the Recenter Board button
+    const onControlStart = () => {
       camLerpRef.current.active = false;
+      if (!attractModeRef.current && !useGameStore.getState().cameraOffCenter) {
+        useGameStore.getState().setCameraOffCenter(true);
+      }
     };
-    controls.addEventListener('start', stopLerp);
+    controls.addEventListener('start', onControlStart);
 
-    // Studio Lighting Rig
+    // Studio Lighting
     const hemiLight = new THREE.HemisphereLight(0xe2e8f0, 0x0f172a, 0.55);
     scene.add(hemiLight);
 
@@ -519,8 +599,8 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
     scene.add(underglow);
     underglowLightRef.current = underglow;
 
-    // Ambient floating stardust
-    const starCount = 140;
+    // Ambient stardust
+    const starCount = 150;
     const starPositions = new Float32Array(starCount * 3);
     for (let i = 0; i < starCount; i++) {
       starPositions[i * 3] = (Math.random() - 0.5) * 28;
@@ -538,12 +618,12 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
     const stars = new THREE.Points(starGeo, starMat);
     scene.add(stars);
 
-    // 3D Holographic Hand Reticle
+    // === UPGRADED 3D HOLOGRAPHIC HAND RETICLE WITH ORBITING ENERGY MOTES & DYNAMIC LIGHT ===
     const reticle = reticleGroupRef.current;
     reticle.visible = false;
 
     const reticleOuter = new THREE.Mesh(
-      new THREE.RingGeometry(0.38, 0.46, 36),
+      new THREE.RingGeometry(0.4, 0.47, 40),
       new THREE.MeshBasicMaterial({
         color: 0x38bdf8,
         transparent: true,
@@ -557,46 +637,95 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
     reticleOuter.name = 'reticleOuter';
     reticle.add(reticleOuter);
 
-    const reticleBeam = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.014, 0.032, 1.5, 12),
+    const reticleInner = new THREE.Mesh(
+      new THREE.RingGeometry(0.24, 0.28, 6),
       new THREE.MeshBasicMaterial({
         color: 0x38bdf8,
         transparent: true,
-        opacity: 0.4,
+        opacity: 0.65,
+        side: THREE.DoubleSide,
         depthWrite: false,
       })
     );
-    reticleBeam.position.y = 0.78;
+    reticleInner.rotation.x = -Math.PI / 2;
+    reticleInner.position.y = 0.028;
+    reticleInner.name = 'reticleInner';
+    reticle.add(reticleInner);
+
+    const reticleBeam = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.012, 0.036, 1.55, 12),
+      new THREE.MeshBasicMaterial({
+        color: 0x38bdf8,
+        transparent: true,
+        opacity: 0.35,
+        depthWrite: false,
+      })
+    );
+    reticleBeam.position.y = 0.8;
     reticleBeam.name = 'reticleBeam';
     reticle.add(reticleBeam);
 
     const reticleOrb = new THREE.Mesh(
-      new THREE.SphereGeometry(0.1, 18, 18),
+      new THREE.SphereGeometry(0.095, 18, 18),
       new THREE.MeshStandardMaterial({
         color: 0x38bdf8,
         emissive: 0x38bdf8,
-        emissiveIntensity: 0.9,
+        emissiveIntensity: 1.1,
         roughness: 0.1,
         metalness: 0.3,
       })
     );
-    reticleOrb.position.y = 1.55;
+    reticleOrb.position.y = 1.58;
     reticleOrb.name = 'reticleOrb';
     reticle.add(reticleOrb);
+
+    // 3 orbiting holographic motes around the reticle
+    const motesGroup = new THREE.Group();
+    motesGroup.name = 'reticleMotes';
+    const moteGeo = new THREE.OctahedronGeometry(0.042, 0);
+    for (let i = 0; i < 3; i++) {
+      const moteMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
+      const mote = new THREE.Mesh(moteGeo, moteMat);
+      const angle = (i / 3) * Math.PI * 2;
+      mote.position.set(Math.cos(angle) * 0.44, 0.22, Math.sin(angle) * 0.44);
+      motesGroup.add(mote);
+    }
+    reticle.add(motesGroup);
+
+    // Dynamic point light illuminating the marble board beneath your hand!
+    const reticleLight = new THREE.PointLight(0x38bdf8, 2.4, 4.2);
+    reticleLight.position.set(0, 0.85, 0);
+    reticle.add(reticleLight);
+    reticleLightRef.current = reticleLight;
+
+    // Levitating magnetic aura ring that spins under a pinched/lifted piece
+    const grabAura = new THREE.Mesh(
+      new THREE.TorusGeometry(0.38, 0.022, 12, 36),
+      new THREE.MeshBasicMaterial({
+        color: 0x34d399,
+        transparent: true,
+        opacity: 0.85,
+      })
+    );
+    grabAura.rotation.x = Math.PI / 2;
+    grabAura.visible = false;
+    grabAuraRef.current = grabAura;
+    scene.add(grabAura);
 
     scene.add(boardGroupRef.current);
     scene.add(piecesGroupRef.current);
     scene.add(highlightsGroupRef.current);
+    scene.add(hintGroupRef.current);
     scene.add(particlesGroupRef.current);
     scene.add(reticle);
 
-    // Build initial board, pieces, highlights
     const initialState = useGameStore.getState();
     buildBoard(initialState.boardTheme);
     syncPieces(initialState.boardTheme);
     syncHighlights();
+    syncHintArrow();
 
-    // Pointer click handling (distinguish clean clicks from OrbitControls drag)
+    // Pointer click handling
     const raycaster = new THREE.Raycaster();
     const pointerNdc = new THREE.Vector2();
     let pointerDownPos = { x: 0, y: 0 };
@@ -608,7 +737,7 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
     const onPointerUp = (e: PointerEvent) => {
       if (attractModeRef.current) return;
       const dist = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
-      if (dist > 6) return; // User was orbiting/panning
+      if (dist > 6) return;
 
       const state = useGameStore.getState();
       if (state.isAiThinking || state.pendingPromotion) return;
@@ -640,7 +769,6 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
 
       const { chess, selectedSquare: currentSel, setSelectedSquare, attemptMove } = state;
 
-      // If a piece is already selected, try moving to clickedSquare
       if (currentSel && currentSel !== clickedSquare) {
         const legalMoves = chess.moves({ square: currentSel, verbose: true });
         if (legalMoves.some((m) => m.to === clickedSquare)) {
@@ -649,7 +777,6 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
         }
       }
 
-      // Otherwise select piece if it belongs to the active turn (and player in AI mode)
       const clickedPiece = chess.get(clickedSquare);
       const canControl =
         clickedPiece &&
@@ -666,7 +793,6 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
     renderer.domElement.addEventListener('pointerdown', onPointerDown);
     renderer.domElement.addEventListener('pointerup', onPointerUp);
 
-    // Resize handling
     const onResize = () => {
       if (!container) return;
       const w = container.clientWidth;
@@ -677,7 +803,6 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
     };
     window.addEventListener('resize', onResize);
 
-    // Main 60fps Animation & Spatial Hand-Tracking Loop
     let rafId = 0;
     let prevTime = performance.now();
 
@@ -687,10 +812,13 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
       prevTime = now;
       const t = now * 0.001;
 
-      // Subtle stardust drift
       stars.rotation.y = t * 0.015;
 
-      // Attract mode slow cinematic orbit
+      // Gentle vertical bob on 3D Coach Hint Arrow
+      if (hintGroupRef.current.children.length > 0) {
+        hintGroupRef.current.position.y = Math.sin(t * 4) * 0.05;
+      }
+
       if (attractModeRef.current) {
         const radius = 12.2;
         camera.position.x = Math.sin(t * 0.18) * radius;
@@ -698,18 +826,19 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
         camera.position.y = 8.4 + Math.sin(t * 0.35) * 0.8;
         camera.lookAt(0, 0, 0);
       } else {
-        // Smooth camera preset transition
         if (camLerpRef.current.active) {
-          camera.position.lerp(camLerpRef.current.targetPos, 0.08);
-          controls.target.lerp(camLerpRef.current.targetLook, 0.08);
-          if (camera.position.distanceTo(camLerpRef.current.targetPos) < 0.04) {
+          camera.position.lerp(camLerpRef.current.targetPos, 0.09);
+          controls.target.lerp(camLerpRef.current.targetLook, 0.09);
+          if (
+            camera.position.distanceTo(camLerpRef.current.targetPos) < 0.04 &&
+            controls.target.distanceTo(camLerpRef.current.targetLook) < 0.04
+          ) {
             camLerpRef.current.active = false;
           }
         }
         controls.update();
       }
 
-      // Pulse check/capture rings
       highlightsGroupRef.current.children.forEach((child) => {
         if (child.userData.pulse && child instanceof THREE.Mesh) {
           const mat = child.material as THREE.MeshBasicMaterial;
@@ -717,7 +846,6 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
         }
       });
 
-      // Parabolic piece move animation
       if (activeAnimRef.current) {
         const anim = activeAnimRef.current;
         const progress = Math.min((now - anim.startTime) / anim.duration, 1);
@@ -730,7 +858,7 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
         }
       }
 
-      // Update capture burst particles
+      // Update capture particles
       for (let i = burstParticlesRef.current.length - 1; i >= 0; i--) {
         const p = burstParticlesRef.current[i];
         p.life += dt;
@@ -743,16 +871,30 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
         p.mesh.position.addScaledVector(p.velocity, dt);
         p.mesh.rotation.x += dt * 5;
         p.mesh.rotation.y += dt * 4;
-        const mat = p.mesh.material as THREE.MeshStandardMaterial;
-        mat.opacity = 1 - p.life / p.maxLife;
+        (p.mesh.material as THREE.MeshStandardMaterial).opacity = 1 - p.life / p.maxLife;
       }
 
-      // === SPATIAL HAND TRACKING 3D INTERACTION ===
+      // Update expanding shockwave ripples
+      for (let i = shockwavesRef.current.length - 1; i >= 0; i--) {
+        const sw = shockwavesRef.current[i];
+        sw.life += dt;
+        if (sw.life >= sw.maxLife) {
+          particlesGroupRef.current.remove(sw.mesh);
+          shockwavesRef.current.splice(i, 1);
+          continue;
+        }
+        const prog = sw.life / sw.maxLife;
+        const eased = 1 - Math.pow(1 - prog, 2.5);
+        const sc = 0.6 + eased * sw.maxScale;
+        sw.mesh.scale.set(sc, sc, 1);
+        (sw.mesh.material as THREE.MeshBasicMaterial).opacity = (1 - prog) * 0.85;
+      }
+
+      // === SPATIAL HAND TRACKING 3D INTERACTION & ANIMATIONS ===
       const state = useGameStore.getState();
       const hand = state.handCursor;
 
       if (!attractModeRef.current && state.handTrackingEnabled && hand && !state.pendingPromotion) {
-        // Compute camera-relative board basis so moving hand right/up always matches screen view
         const camForward = new THREE.Vector3();
         camera.getWorldDirection(camForward);
         camForward.y = 0;
@@ -760,7 +902,6 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
         camForward.normalize();
         const camRight = new THREE.Vector3().crossVectors(camForward, new THREE.Vector3(0, 1, 0)).normalize();
 
-        // Map hand (0..1, 0..1) into -4.2..+4.2 along camera-aligned board axes
         const nx = (hand.x - 0.5) * 8.4;
         const ny = (0.5 - hand.y) * 8.4;
         const desiredWorld = new THREE.Vector3()
@@ -769,7 +910,11 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
         desiredWorld.x = THREE.MathUtils.clamp(desiredWorld.x, -4.1, 4.1);
         desiredWorld.z = THREE.MathUtils.clamp(desiredWorld.z, -4.1, 4.1);
 
+        prevHandWorldRef.current.copy(handSmoothedWorldRef.current);
         handSmoothedWorldRef.current.lerp(desiredWorld, 0.35);
+        const velX = handSmoothedWorldRef.current.x - prevHandWorldRef.current.x;
+        const velZ = handSmoothedWorldRef.current.z - prevHandWorldRef.current.z;
+
         const hoveredSq = worldToSquare(handSmoothedWorldRef.current.x, handSmoothedWorldRef.current.z);
 
         if (hoveredSq !== lastHoveredSqRef.current) {
@@ -777,18 +922,18 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
           state.setHoveredSquare(hoveredSq);
         }
 
-        // Update 3D holographic reticle
         reticle.visible = true;
         const snappedPos = hoveredSq ? squareToWorld(hoveredSq) : handSmoothedWorldRef.current;
         reticle.position.x = THREE.MathUtils.lerp(reticle.position.x, snappedPos.x, 0.45);
         reticle.position.z = THREE.MathUtils.lerp(reticle.position.z, snappedPos.z, 0.45);
 
         const outerMesh = reticle.getObjectByName('reticleOuter') as THREE.Mesh | undefined;
+        const innerMesh = reticle.getObjectByName('reticleInner') as THREE.Mesh | undefined;
         const beamMesh = reticle.getObjectByName('reticleBeam') as THREE.Mesh | undefined;
         const orbMesh = reticle.getObjectByName('reticleOrb') as THREE.Mesh | undefined;
+        const motes = reticle.getObjectByName('reticleMotes') as THREE.Group | undefined;
 
-        // Determine reticle accent color based on context
-        let reticleColor = 0x38bdf8; // Cyan hover
+        let reticleColor = 0x38bdf8;
         if (handGrabbedSquareRef.current && hoveredSq) {
           const legal = state.chess
             .moves({ square: handGrabbedSquareRef.current, verbose: true })
@@ -805,30 +950,47 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
             p &&
             p.color === state.chess.turn() &&
             (state.gameMode === 'pvp' || p.color === state.playerColor);
-          if (ownTurn) reticleColor = 0xfbbf24; // Gold = grabbable piece!
+          if (ownTurn) reticleColor = 0xfbbf24;
         }
 
         if (outerMesh) {
           (outerMesh.material as THREE.MeshBasicMaterial).color.setHex(reticleColor);
-          const scale = hand.isPinching ? 0.85 : 1 + Math.sin(t * 4) * 0.05;
+          const scale = hand.isPinching ? 0.88 : 1 + Math.sin(t * 4) * 0.05;
           outerMesh.scale.set(scale, scale, 1);
+          outerMesh.rotation.z = t * 0.9;
+        }
+        if (innerMesh) {
+          (innerMesh.material as THREE.MeshBasicMaterial).color.setHex(reticleColor);
+          innerMesh.rotation.z = -t * 1.8;
         }
         if (beamMesh) {
           (beamMesh.material as THREE.MeshBasicMaterial).color.setHex(reticleColor);
+          (beamMesh.material as THREE.MeshBasicMaterial).opacity = hand.isPinching ? 0.55 : 0.25;
         }
         if (orbMesh) {
           const mat = orbMesh.material as THREE.MeshStandardMaterial;
           mat.color.setHex(reticleColor);
           mat.emissive.setHex(reticleColor);
-          orbMesh.position.y = hand.isPinching ? 1.15 : 1.5 + Math.sin(t * 5) * 0.08;
+          orbMesh.position.y = hand.isPinching ? 1.35 : 1.58 + Math.sin(t * 5) * 0.07;
+        }
+        if (motes) {
+          motes.rotation.y = t * (hand.isPinching ? 3.8 : 1.6);
+          motes.position.y = hand.isPinching ? 0.55 : Math.sin(t * 3) * 0.08;
+          motes.children.forEach((m) => {
+            if (m instanceof THREE.Mesh) {
+              (m.material as THREE.MeshBasicMaterial).color.setHex(reticleColor);
+            }
+          });
+        }
+        if (reticleLightRef.current) {
+          reticleLightRef.current.color.setHex(reticleColor);
+          reticleLightRef.current.intensity = hand.isPinching ? 3.4 : 2.0;
         }
 
-        // Handle Pinch State Transitions
         const wasPinching = handPinchPrevRef.current;
         const isPinching = hand.isPinching;
 
         if (isPinching && !wasPinching && hoveredSq && !state.isAiThinking) {
-          // Pinch START: try to grab piece at hoveredSq
           const piece = state.chess.get(hoveredSq);
           const canGrab =
             piece &&
@@ -838,10 +1000,10 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
           if (canGrab) {
             handGrabbedSquareRef.current = hoveredSq;
             state.setSelectedSquare(hoveredSq);
+            spawnShockwave(squareToWorld(hoveredSq), 0x34d399, 2.4);
             if (state.soundEnabled) soundEngine.playPinchGrab();
           }
         } else if (!isPinching && wasPinching && handGrabbedSquareRef.current) {
-          // Pinch RELEASE: drop piece & attempt move
           const fromSq = handGrabbedSquareRef.current;
           const grabbedObj = pieceMapRef.current.get(fromSq);
           handGrabbedSquareRef.current = null;
@@ -853,50 +1015,79 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
             if (legal) {
               state.attemptMove(fromSq, hoveredSq);
             } else {
-              // Snap back
-              if (grabbedObj) grabbedObj.position.copy(squareToWorld(fromSq));
+              if (grabbedObj) {
+                grabbedObj.position.copy(squareToWorld(fromSq));
+                grabbedObj.rotation.set(0, 0, 0);
+              }
               state.setSelectedSquare(null);
               if (state.soundEnabled) soundEngine.playInvalid();
             }
           } else {
-            // Released on same square: keep selected or snap down
-            if (grabbedObj) grabbedObj.position.copy(squareToWorld(fromSq));
+            if (grabbedObj) {
+              grabbedObj.position.copy(squareToWorld(fromSq));
+              grabbedObj.rotation.set(0, 0, 0);
+            }
             state.setSelectedSquare(null);
           }
         }
         handPinchPrevRef.current = isPinching;
 
-        // Smoothly float ONLY the pinched/grabbed piece — keep hovered pieces firmly seated on the board
+        // Levitating magnetic aura under grabbed piece
+        if (grabAuraRef.current) {
+          if (handGrabbedSquareRef.current) {
+            grabAuraRef.current.visible = true;
+            grabAuraRef.current.position.set(
+              handSmoothedWorldRef.current.x,
+              0.84,
+              handSmoothedWorldRef.current.z
+            );
+            grabAuraRef.current.rotation.z = t * 4.5;
+            (grabAuraRef.current.material as THREE.MeshBasicMaterial).color.setHex(reticleColor);
+          } else {
+            grabAuraRef.current.visible = false;
+          }
+        }
+
+        // Float ONLY the grabbed piece with subtle physical glide tilt
         pieceMapRef.current.forEach((mesh, sq) => {
           if (activeAnimRef.current && activeAnimRef.current.mesh === mesh) return;
           if (sq === handGrabbedSquareRef.current) {
             const target = new THREE.Vector3(
               handSmoothedWorldRef.current.x,
-              0.92,
+              0.92 + Math.sin(t * 6) * 0.035,
               handSmoothedWorldRef.current.z
             );
             mesh.position.lerp(target, 0.38);
+            mesh.rotation.z = THREE.MathUtils.lerp(mesh.rotation.z, THREE.MathUtils.clamp(-velX * 1.4, -0.25, 0.25), 0.25);
+            mesh.rotation.x = THREE.MathUtils.lerp(mesh.rotation.x, THREE.MathUtils.clamp(velZ * 1.4, -0.25, 0.25), 0.25);
           } else {
             const base = squareToWorld(sq);
             mesh.position.x = THREE.MathUtils.lerp(mesh.position.x, base.x, 0.28);
             mesh.position.z = THREE.MathUtils.lerp(mesh.position.z, base.z, 0.28);
             mesh.position.y = THREE.MathUtils.lerp(mesh.position.y, 0, 0.28);
+            mesh.rotation.x = THREE.MathUtils.lerp(mesh.rotation.x, 0, 0.25);
+            mesh.rotation.z = THREE.MathUtils.lerp(mesh.rotation.z, 0, 0.25);
           }
         });
       } else {
         reticle.visible = false;
+        if (grabAuraRef.current) grabAuraRef.current.visible = false;
         if (handGrabbedSquareRef.current) {
           const fromObj = pieceMapRef.current.get(handGrabbedSquareRef.current);
-          if (fromObj) fromObj.position.copy(squareToWorld(handGrabbedSquareRef.current));
+          if (fromObj) {
+            fromObj.position.copy(squareToWorld(handGrabbedSquareRef.current));
+            fromObj.rotation.set(0, 0, 0);
+          }
           handGrabbedSquareRef.current = null;
         }
         handPinchPrevRef.current = false;
 
-        // Gentle lift for mouse-selected piece
         pieceMapRef.current.forEach((mesh, sq) => {
           if (activeAnimRef.current && activeAnimRef.current.mesh === mesh) return;
           const targetY = sq === state.selectedSquare ? 0.24 : 0;
           mesh.position.y = THREE.MathUtils.lerp(mesh.position.y, targetY, 0.2);
+          mesh.rotation.x = THREE.MathUtils.lerp(mesh.rotation.x, 0, 0.25);
+          mesh.rotation.z = THREE.MathUtils.lerp(mesh.rotation.z, 0, 0.25);
         });
       }
 
@@ -908,7 +1099,7 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
     return () => {
       cancelAnimationFrame(rafId);
       window.removeEventListener('resize', onResize);
-      controls.removeEventListener('start', stopLerp);
+      controls.removeEventListener('start', onControlStart);
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       renderer.domElement.removeEventListener('pointerup', onPointerUp);
       controls.dispose();
@@ -920,31 +1111,32 @@ const ChessScene3D: React.FC<ChessScene3DProps> = ({ attractMode = false }) => {
     };
   }, []);
 
-  // Rebuild board & pieces when theme changes
   useEffect(() => {
     buildBoard(boardTheme);
     syncPieces(boardTheme);
     syncHighlights();
   }, [boardTheme]);
 
-  // Sync pieces & highlights when FEN changes
   useEffect(() => {
     syncPieces(boardTheme);
     syncHighlights();
   }, [fen]);
 
-  // Sync highlights when selectedSquare changes
   useEffect(() => {
     syncHighlights();
   }, [selectedSquare]);
 
-  // Trigger smooth camera preset animation
+  useEffect(() => {
+    syncHintArrow();
+  }, [hintArrow]);
+
   useEffect(() => {
     if (cameraPresetTick === 0) return;
     const preset = CAMERA_PRESETS[cameraPreset];
+    const aspect = cameraRef.current ? cameraRef.current.aspect : 1.5;
     camLerpRef.current = {
       active: true,
-      targetPos: new THREE.Vector3(...preset.pos),
+      targetPos: getResponsiveCameraPos(cameraPreset, aspect),
       targetLook: new THREE.Vector3(...preset.target),
     };
   }, [cameraPreset, cameraPresetTick]);

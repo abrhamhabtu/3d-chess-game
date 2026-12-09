@@ -1,17 +1,24 @@
 import { create } from 'zustand';
 import { Chess, Color, Move, PieceSymbol, Square } from 'chess.js';
-import { AIDifficulty, getBestAIMove } from '../engine/chessAI';
+import {
+  AIDifficulty,
+  analyzePlayerMove,
+  describeMoveReason,
+  evaluateBoard,
+  getBestAIMove,
+  getBestMoveWithEval,
+  MoveAnalysis,
+} from '../engine/chessAI';
 import { soundEngine } from '../utils/soundEffects';
 
 export type GameMode = 'ai' | 'pvp';
 export type CameraPreset = 'white' | 'black' | 'overhead' | 'cinematic';
 export type BoardTheme = 'obsidian-gold' | 'emerald-marble' | 'midnight-cyan';
+export type PipCorner = 'bottom-right' | 'top-right' | 'bottom-left';
 
 export interface HandCursorData {
-  // Normalized 0..1 in active tracking space (mirrored so right = right)
   x: number;
   y: number;
-  // Pinch ratio (distance / palmScale)
   pinchRatio: number;
   isPinching: boolean;
   confidence: number;
@@ -33,6 +40,14 @@ export interface LastMoveInfo {
   timestamp: number;
 }
 
+export interface HintArrow {
+  from: Square;
+  to: Square;
+  san: string;
+  reason: string;
+  color?: 'gold' | 'cyan';
+}
+
 interface GameStore {
   chess: Chess;
   fen: string;
@@ -45,6 +60,12 @@ interface GameStore {
   capturedByWhite: PieceSymbol[];
   capturedByBlack: PieceSymbol[];
 
+  // Coach / Learning Mode & Live Evaluation
+  coachMode: boolean;
+  evalCp: number;
+  lastAnalysis: MoveAnalysis | null;
+  hintArrow: HintArrow | null;
+
   // Settings & Modes
   gameMode: GameMode;
   aiDifficulty: AIDifficulty;
@@ -54,6 +75,7 @@ interface GameStore {
   boardTheme: BoardTheme;
   cameraPreset: CameraPreset;
   cameraPresetTick: number;
+  cameraOffCenter: boolean;
 
   // Promotion
   pendingPromotion: PendingPromotion | null;
@@ -61,12 +83,14 @@ interface GameStore {
   // Hand Tracking State
   handTrackingEnabled: boolean;
   handMirror: boolean;
-  pinchSensitivity: number; // 0.32..0.52 (default 0.42)
+  pinchSensitivity: number;
   handCursor: HandCursorData | null;
   handTrackerStatus: 'idle' | 'loading' | 'ready' | 'tracking' | 'error';
   handTrackerError: string | null;
   handFps: number;
   handDelegate: 'GPU' | 'CPU' | null;
+  cameraPipCorner: PipCorner;
+  cameraPipMinimized: boolean;
 
   // Actions
   setSelectedSquare: (sq: Square | null) => void;
@@ -83,6 +107,11 @@ interface GameStore {
   setSoundEnabled: (enabled: boolean) => void;
   setBoardTheme: (theme: BoardTheme) => void;
   setCameraPreset: (preset: CameraPreset) => void;
+  recenterCamera: () => void;
+  setCameraOffCenter: (off: boolean) => void;
+  setCoachMode: (enabled: boolean) => void;
+  requestHint: () => void;
+  clearHint: () => void;
   setHandTrackingEnabled: (enabled: boolean) => void;
   setHandMirror: (mirror: boolean) => void;
   setPinchSensitivity: (val: number) => void;
@@ -93,10 +122,13 @@ interface GameStore {
     fps?: number;
     delegate?: 'GPU' | 'CPU' | null;
   }) => void;
+  cycleCameraPipCorner: () => void;
+  setCameraPipMinimized: (min: boolean) => void;
   triggerAIMoveIfNeeded: () => void;
 }
 
 const PIECE_ORDER: Record<PieceSymbol, number> = { q: 1, r: 2, b: 3, n: 4, p: 5, k: 6 };
+const PIP_CORNERS: PipCorner[] = ['bottom-right', 'top-right', 'bottom-left'];
 
 function computeCaptured(moves: Move[], upToIndex: number) {
   const capturedByWhite: PieceSymbol[] = [];
@@ -130,6 +162,11 @@ export const useGameStore = create<GameStore>((set, get) => {
     capturedByWhite: [],
     capturedByBlack: [],
 
+    coachMode: true,
+    evalCp: 0,
+    lastAnalysis: null,
+    hintArrow: null,
+
     gameMode: 'ai',
     aiDifficulty: 'club',
     playerColor: 'w',
@@ -138,6 +175,7 @@ export const useGameStore = create<GameStore>((set, get) => {
     boardTheme: 'obsidian-gold',
     cameraPreset: 'white',
     cameraPresetTick: 0,
+    cameraOffCenter: false,
 
     pendingPromotion: null,
 
@@ -149,15 +187,16 @@ export const useGameStore = create<GameStore>((set, get) => {
     handTrackerError: null,
     handFps: 0,
     handDelegate: null,
+    cameraPipCorner: 'bottom-right',
+    cameraPipMinimized: false,
 
     setSelectedSquare: (sq) => set({ selectedSquare: sq }),
     setHoveredSquare: (sq) => set({ hoveredSquare: sq }),
 
     attemptMove: (from, to, promotion) => {
       const state = get();
-      const { chess, soundEnabled, moveHistory, historyIndex } = state;
+      const { chess, soundEnabled, moveHistory, historyIndex, coachMode, gameMode, playerColor } = state;
 
-      // Check if this move requires pawn promotion choice
       const piece = chess.get(from);
       if (
         piece &&
@@ -172,6 +211,8 @@ export const useGameStore = create<GameStore>((set, get) => {
         }
       }
 
+      const fenBefore = chess.fen();
+
       try {
         const result = chess.move({ from, to, promotion: promotion || 'q' });
         if (!result) return null;
@@ -180,6 +221,15 @@ export const useGameStore = create<GameStore>((set, get) => {
         nextHistory.push(result);
         const nextIndex = nextHistory.length;
         const { capturedByWhite, capturedByBlack } = computeCaptured(nextHistory, nextIndex);
+
+        // Analyze human player moves in Coach Mode
+        const isHumanMove = gameMode === 'pvp' || result.color === playerColor;
+        let analysis: MoveAnalysis | null = state.lastAnalysis;
+        if (coachMode && isHumanMove) {
+          analysis = analyzePlayerMove(fenBefore, result);
+        }
+
+        const evalCp = evaluateBoard(chess);
 
         if (soundEnabled) {
           if (chess.isCheckmate() || chess.isDraw()) {
@@ -198,10 +248,13 @@ export const useGameStore = create<GameStore>((set, get) => {
           turn: chess.turn(),
           selectedSquare: null,
           pendingPromotion: null,
+          hintArrow: null,
           moveHistory: nextHistory,
           historyIndex: nextIndex,
           capturedByWhite,
           capturedByBlack,
+          evalCp,
+          lastAnalysis: analysis,
           lastMove: {
             from: result.from,
             to: result.to,
@@ -252,11 +305,8 @@ export const useGameStore = create<GameStore>((set, get) => {
       aiTimeoutId = window.setTimeout(() => {
         const best = getBestAIMove(currentFen, difficulty);
         set({ isAiThinking: false });
-        if (best) {
-          // Ensure board didn't reset while thinking
-          if (get().fen === currentFen) {
-            get().attemptMove(best.from, best.to, best.promotion || 'q');
-          }
+        if (best && get().fen === currentFen) {
+          get().attemptMove(best.from, best.to, best.promotion || 'q');
         }
       }, 420);
     },
@@ -269,7 +319,6 @@ export const useGameStore = create<GameStore>((set, get) => {
       const state = get();
       if (state.historyIndex <= 0) return;
 
-      // In AI mode, undo 2 plies (AI + player) if it's currently player's turn and >= 2 moves exist
       const steps =
         state.gameMode === 'ai' &&
         state.chess.turn() === state.playerColor &&
@@ -307,7 +356,9 @@ export const useGameStore = create<GameStore>((set, get) => {
         historyIndex: clamped,
         selectedSquare: null,
         pendingPromotion: null,
+        hintArrow: null,
         isAiThinking: false,
+        evalCp: evaluateBoard(chess),
         capturedByWhite,
         capturedByBlack,
         lastMove: last
@@ -337,6 +388,9 @@ export const useGameStore = create<GameStore>((set, get) => {
         selectedSquare: null,
         hoveredSquare: null,
         lastMove: null,
+        lastAnalysis: null,
+        hintArrow: null,
+        evalCp: 0,
         moveHistory: [],
         historyIndex: 0,
         capturedByWhite: [],
@@ -348,16 +402,46 @@ export const useGameStore = create<GameStore>((set, get) => {
 
     setGameMode: (mode) => {
       set({ gameMode: mode });
-      if (mode === 'ai') {
-        get().triggerAIMoveIfNeeded();
-      }
+      if (mode === 'ai') get().triggerAIMoveIfNeeded();
     },
 
     setAiDifficulty: (diff) => set({ aiDifficulty: diff }),
     setSoundEnabled: (enabled) => set({ soundEnabled: enabled }),
     setBoardTheme: (theme) => set({ boardTheme: theme }),
     setCameraPreset: (preset) =>
-      set((s) => ({ cameraPreset: preset, cameraPresetTick: s.cameraPresetTick + 1 })),
+      set((s) => ({
+        cameraPreset: preset,
+        cameraPresetTick: s.cameraPresetTick + 1,
+        cameraOffCenter: false,
+      })),
+    recenterCamera: () =>
+      set((s) => ({
+        cameraPreset: s.gameMode === 'pvp' && s.turn === 'b' ? 'black' : 'white',
+        cameraPresetTick: s.cameraPresetTick + 1,
+        cameraOffCenter: false,
+      })),
+    setCameraOffCenter: (off) => set({ cameraOffCenter: off }),
+    setCoachMode: (enabled) => set({ coachMode: enabled, hintArrow: enabled ? get().hintArrow : null }),
+
+    requestHint: () => {
+      const state = get();
+      if (state.chess.isGameOver() || state.isAiThinking) return;
+      const best = getBestMoveWithEval(state.chess.fen(), 2);
+      if (!best) return;
+      set({
+        hintArrow: {
+          from: best.move.from,
+          to: best.move.to,
+          san: best.move.san,
+          reason: describeMoveReason(best.move),
+          color: 'gold',
+        },
+        selectedSquare: best.move.from,
+      });
+    },
+
+    clearHint: () => set({ hintArrow: null }),
+
     setHandTrackingEnabled: (enabled) =>
       set({
         handTrackingEnabled: enabled,
@@ -375,5 +459,11 @@ export const useGameStore = create<GameStore>((set, get) => {
         handFps: meta.fps ?? s.handFps,
         handDelegate: meta.delegate !== undefined ? meta.delegate : s.handDelegate,
       })),
+    cycleCameraPipCorner: () =>
+      set((s) => {
+        const idx = PIP_CORNERS.indexOf(s.cameraPipCorner);
+        return { cameraPipCorner: PIP_CORNERS[(idx + 1) % PIP_CORNERS.length] };
+      }),
+    setCameraPipMinimized: (min) => set({ cameraPipMinimized: min }),
   };
 });
